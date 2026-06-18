@@ -1,0 +1,17 @@
+﻿{
+    "VaultName":  "Con-Tek PDM Vault",
+    "TopAssemblyPath":  "C:\\Con-Tek PDM Vault\\Projects\\3172 Greenheck - Additional Module\\Solidworks\\3172-500.SLDASM",
+    "OutputFolder":  "U:\\JOB MISC\\3154\\Final Drawings",
+    "LogFolder":  ".\\logs",
+    "DrawingSearchRoots":  [
+                               "C:\\Con-Tek PDM Vault"
+                           ],
+    "DrawingNamePattern":  "{ModelBaseName}.SLDDRW",
+    "PdfNamePattern":  "{DrawingBaseName}.pdf",
+    "UsePdmApi":  false,
+    "IncludePartDrawings":  true,
+    "IncludeSubassemblyDrawings":  true,
+    "IncludeTopAssemblyDrawing":  true,
+    "OverwriteExistingPdfs":  true,
+    "OpenSolidWorksVisible":  false
+}

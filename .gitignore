@@ -1,0 +1,15 @@
+logs/
+__pycache__/
+
+test-pack-and-go*/
+test-pdf-output*/
+
+*.pdf
+
+pack-and-go-config.json
+pack-and-go-macro-config.txt
+recent-docs-restore.txt
+document-visibility-restore.txt
+
+*.tmp
+*.log

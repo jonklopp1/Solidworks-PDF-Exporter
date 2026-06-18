@@ -1,0 +1,17 @@
+{
+  "VaultName": "YOUR_PDM_VAULT_NAME",
+  "TopAssemblyPath": "C:\\Path\\Inside\\Vault\\MainAssembly.SLDASM",
+  "OutputFolder": "C:\\Temp\\DrawingPackagePdfs",
+  "LogFolder": ".\\logs",
+  "DrawingSearchRoots": [
+    "C:\\Path\\Inside\\Vault"
+  ],
+  "DrawingNamePattern": "{ModelBaseName}.SLDDRW",
+  "PdfNamePattern": "{DrawingBaseName}.pdf",
+  "UsePdmApi": false,
+  "IncludePartDrawings": true,
+  "IncludeSubassemblyDrawings": true,
+  "IncludeTopAssemblyDrawing": true,
+  "OverwriteExistingPdfs": true,
+  "OpenSolidWorksVisible": false
+}
