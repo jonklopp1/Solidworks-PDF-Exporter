@@ -8,6 +8,17 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 $script:RunLogPath = $null
+$script:cancelPath = [Environment]::GetEnvironmentVariable("SW_PDF_CANCEL_FILE")
+
+function Exit-IfCancelled {
+    param([int]$ChildExitCode = 0)
+
+    if ($ChildExitCode -eq 130 -or [IO.File]::Exists($script:cancelPath)) {
+        Write-RunLog "Cancelled. Completed PDFs were kept."
+        Write-Host "Cancelled. Completed PDFs were kept."
+        exit 130
+    }
+}
 
 function Write-RunLog {
     param([string]$Message)
@@ -106,6 +117,7 @@ function Write-PartsWithoutDrawingsReport {
     $missingParts = @(
         Get-ChildItem -LiteralPath $PackAndGoFolder -Recurse -ErrorAction SilentlyContinue |
             Where-Object {
+                Exit-IfCancelled
                 -not $_.PSIsContainer -and
                 $_.Name -match "\.sldprt$" -and
                 -not $drawingNames.Contains([System.IO.Path]::GetFileNameWithoutExtension($_.Name))
@@ -123,6 +135,197 @@ function Write-PartsWithoutDrawingsReport {
 
     Write-Host "Parts without drawings: $($missingParts.Count)"
     Write-Host "Parts without drawings list: $ReportPath"
+}
+
+function Write-AssembliesWithoutDrawingsReport {
+    param(
+        [string]$PackAndGoFolder,
+        [string]$ReportPath,
+        [object[]]$Drawings
+    )
+
+    $reportFolder = Split-Path -Parent $ReportPath
+    New-DirectoryIfMissing $reportFolder
+
+    $drawingNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($drawing in $Drawings) {
+        [void]$drawingNames.Add([System.IO.Path]::GetFileNameWithoutExtension($drawing.Name))
+    }
+
+    $missingAssemblies = @(
+        Get-ChildItem -LiteralPath $PackAndGoFolder -Recurse -ErrorAction SilentlyContinue |
+            Where-Object {
+                Exit-IfCancelled
+                -not $_.PSIsContainer -and
+                $_.Name -match "\.sldasm$" -and
+                -not $drawingNames.Contains([System.IO.Path]::GetFileNameWithoutExtension($_.Name))
+            } |
+            Sort-Object Name, FullName |
+            ForEach-Object { Get-RelativePath $PackAndGoFolder $_.FullName }
+    )
+
+    @(
+        "Assemblies without drawings"
+        "Pack and Go folder: $PackAndGoFolder"
+        "Count: $($missingAssemblies.Count)"
+        ""
+    ) + $missingAssemblies | Set-Content -Path $ReportPath -Encoding UTF8
+
+    Write-Host "Assemblies without drawings: $($missingAssemblies.Count)"
+    Write-Host "Assemblies without drawings list: $ReportPath"
+}
+
+function Format-SwFlagNames {
+    param(
+        [int]$Value,
+        [hashtable]$Flags
+    )
+
+    if ($Value -eq 0) {
+        return "None"
+    }
+
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($key in $Flags.Keys) {
+        if (($Value -band [int]$key) -eq [int]$key) {
+            $names.Add([string]$Flags[$key])
+        }
+    }
+
+    if ($names.Count -eq 0) {
+        return "Unknown"
+    }
+
+    return ($names | Sort-Object) -join ", "
+}
+
+function Format-SwOpenResult {
+    param(
+        [int]$Errors,
+        [int]$Warnings
+    )
+
+    $loadErrors = @{
+        1 = "swGenericError"
+        2 = "swFileNotFoundError"
+        4 = "swIdMatchError"
+        8 = "swReadOnlyWarn"
+        16 = "swSharingViolationWarn"
+        32 = "swDrawingANSIUpdateWarn"
+        64 = "swSheetScaleUpdateWarn"
+        128 = "swNeedsRegenWarn"
+        256 = "swBasePartNotLoadedWarn"
+        512 = "swFileAlreadyOpenWarn"
+        1024 = "swInvalidFileTypeError"
+        2048 = "swDrawingsOnlyRapidDraftWarn"
+        4096 = "swViewOnlyRestrictions"
+        8192 = "swFutureVersion"
+        16384 = "swViewMissingReferencedConfig"
+        32768 = "swDrawingSFSymbolConvertWarn"
+        65536 = "swFileWithSameTitleAlreadyOpen"
+        131072 = "swLiquidMachineDoc"
+        262144 = "swLowResourcesError"
+        524288 = "swNoDisplayData"
+        1048576 = "swAddinInteruptError"
+        2097152 = "swFileRequiresRepairError"
+        4194304 = "swFileCriticalDataRepairError"
+        8388608 = "swApplicationBusy"
+        16777216 = "swConnectedIsOffline"
+    }
+
+    $loadWarnings = @{
+        1 = "swFileLoadWarning_IdMismatch"
+        2 = "swFileLoadWarning_ReadOnly"
+        4 = "swFileLoadWarning_SharingViolation"
+        8 = "swFileLoadWarning_DrawingANSIUpdate"
+        16 = "swFileLoadWarning_SheetScaleUpdate"
+        32 = "swFileLoadWarning_NeedsRegen"
+        64 = "swFileLoadWarning_BasePartNotLoaded"
+        128 = "swFileLoadWarning_AlreadyOpen"
+        256 = "swFileLoadWarning_DrawingsOnlyRapidDraft"
+        512 = "swFileLoadWarning_ViewOnlyRestrictions"
+        1024 = "swFileLoadWarning_ViewMissingReferencedConfig"
+        2048 = "swFileLoadWarning_DrawingSFSymbolConvert"
+        4096 = "swFileLoadWarning_RevolveDimTolerance"
+        8192 = "swFileLoadWarning_ModelOutOfDate"
+        16384 = "swFileLoadWarning_DimensionsReferencedIncorrectlyToModels"
+        32768 = "swFileLoadWarning_ComponentMissingReferencedConfig"
+        65536 = "swFileLoadWarning_InvisibleDoc_LinkedDesignTableUpdateFail"
+        131072 = "swFileLoadWarning_MissingDesignTable"
+        262144 = "swFileLoadWarning_AutomaticRepair"
+        524288 = "swFileLoadWarning_CriticalDataRepair"
+        1048576 = "swFileLoadWarning_MissingExternalReferences"
+    }
+
+    return "Errors=$Errors ($(Format-SwFlagNames $Errors $loadErrors)) Warnings=$Warnings ($(Format-SwFlagNames $Warnings $loadWarnings))"
+}
+
+function Get-SwOpenFailureHelp {
+    param([int]$Errors)
+
+    if (($Errors -band 4194304) -ne 0) {
+        return "SolidWorks says this file needs critical data repair. Open it manually in SolidWorks, allow repair prompts to finish, rebuild/save it, then rerun the exporter."
+    }
+
+    if (($Errors -band 2097152) -ne 0) {
+        return "SolidWorks says this file requires repair. Open it manually in SolidWorks, repair/rebuild/save it, then rerun the exporter."
+    }
+
+    if (($Errors -band 8192) -ne 0) {
+        return "This file was saved in a newer SolidWorks version than the installed exporter machine can open."
+    }
+
+    if (($Errors -band 2) -ne 0) {
+        return "Check that the selected file path exists and is accessible from this computer."
+    }
+
+    if (($Errors -band 8388608) -ne 0) {
+        return "SolidWorks reported that it is busy. Close dialogs, let SolidWorks finish processing, then rerun."
+    }
+
+    return ""
+}
+
+function Format-SwSaveResult {
+    param(
+        [int]$Errors,
+        [int]$Warnings
+    )
+
+    $saveErrors = @{
+        1 = "swGenericSaveError"
+        2 = "swReadOnlySaveError"
+        4 = "swFileNameEmpty"
+        8 = "swFileNameContainsAtSign"
+        16 = "swFileLockError"
+        32 = "swFileSaveFormatNotAvailable"
+        64 = "swFileSaveWithRebuildError"
+        128 = "swFileSaveAsDoNotOverwrite"
+        256 = "swFileSaveAsInvalidFileExtension"
+        512 = "swFileSaveAsNoSelection"
+        1024 = "swFileSaveAsBadEDrawingsVersion"
+        2048 = "swFileSaveAsNameExceedsMaxPathLength"
+        4096 = "swFileSaveAsNotSupported"
+        8192 = "swFileSaveRequiresSavingReferences"
+        16384 = "swFileSaveAsDetachedDrawingsNotSupported"
+    }
+
+    $saveWarnings = @{
+        1 = "swFileSaveWarning_RebuildError"
+        2 = "swFileSaveWarning_NeedsRebuild"
+        4 = "swFileSaveWarning_ViewsNeedUpdate"
+        8 = "swFileSaveWarning_AnimatorNeedToSolve"
+        16 = "swFileSaveWarning_AnimatorFeatureEdits"
+        32 = "swFileSaveWarning_EdrwingsBadSelection"
+        64 = "swFileSaveWarning_AnimatorLightEdits"
+        128 = "swFileSaveWarning_AnimatorCameraViews"
+        256 = "swFileSaveWarning_AnimatorSectionViews"
+        512 = "swFileSaveWarning_MissingOLEObjects"
+        1024 = "swFileSaveWarning_OpenedViewOnly"
+        2048 = "swFileSaveWarning_XmlInvalid"
+    }
+
+    return "Errors=$Errors ($(Format-SwFlagNames $Errors $saveErrors)) Warnings=$Warnings ($(Format-SwFlagNames $Warnings $saveWarnings))"
 }
 
 function Read-CompletedLine {
@@ -194,9 +397,11 @@ function Invoke-MasterPdfMerge {
     param(
         [string]$OutputFolder,
         [string]$TopAssemblyPath,
-        [string]$PythonExecutable
+        [string]$PythonExecutable,
+        [switch]$MasterOnly
     )
 
+    Exit-IfCancelled
     $mergeScript = Join-Path $PSScriptRoot "Merge-DrawingPdfs.py"
     if (-not (Test-Path -LiteralPath $mergeScript)) {
         throw "Master PDF merge script not found: $mergeScript"
@@ -207,6 +412,9 @@ function Invoke-MasterPdfMerge {
     }
 
     $assemblyBase = [System.IO.Path]::GetFileNameWithoutExtension($TopAssemblyPath)
+    if ($MasterOnly -and [string]::IsNullOrWhiteSpace($assemblyBase)) {
+        $assemblyBase = (Get-Item -LiteralPath $OutputFolder).Name
+    }
     if ([string]::IsNullOrWhiteSpace($assemblyBase)) {
         $assemblyBase = "Drawing Package"
     }
@@ -217,8 +425,11 @@ function Invoke-MasterPdfMerge {
     $failureLogPath = Join-Path $OutputFolder "master_pdf_merge_failures.txt"
     $failedDrawingsLogPath = Join-Path $OutputFolder "pack_and_go_failed_exports.csv"
     $partsWithoutDrawingsPath = Join-Path $OutputFolder "parts_without_drawings.txt"
+    $assembliesWithoutDrawingsPath = Join-Path $OutputFolder "assemblies_without_drawings.txt"
 
-    Write-Host "PROGRESS_DONE|Drawing export complete"
+    if (-not $MasterOnly) {
+        Write-Host "PROGRESS_DONE|Drawing export complete"
+    }
     Write-Host "EXPORT_STAGE|Creating master PDF..."
     Write-Host "Creating master PDF: $masterPdfPath"
     Write-RunLog "Creating master PDF: $masterPdfPath"
@@ -229,13 +440,15 @@ function Invoke-MasterPdfMerge {
         --order-log $orderLogPath `
         --failure-log $failureLogPath `
         --failed-drawings-log $failedDrawingsLogPath `
-        --parts-without-drawings $partsWithoutDrawingsPath 2>&1
+        --parts-without-drawings $partsWithoutDrawingsPath `
+        --assemblies-without-drawings $assembliesWithoutDrawingsPath 2>&1
 
     foreach ($line in $mergeOutput) {
         Write-Host $line
         Write-RunLog "MERGE: $line"
     }
 
+    if ($LASTEXITCODE -eq 130) { Exit-IfCancelled 130 }
     if ($LASTEXITCODE -ne 0) {
         throw "Master PDF merge failed with exit code $LASTEXITCODE."
     }
@@ -275,6 +488,7 @@ function Invoke-CompiledExporter {
         [int]$IdleTimeoutMinutes
     )
 
+    Exit-IfCancelled
     $exePath = Join-Path $PSScriptRoot "PackAndGoPdfConsoleExporter.exe"
     if (-not (Test-Path -LiteralPath $exePath)) {
         throw "Compiled exporter not found: $exePath"
@@ -314,7 +528,9 @@ function Invoke-CompiledExporter {
             $stderrTask = $process.StandardError.ReadLineAsync()
         }
 
-        if ($IdleTimeoutMinutes -gt 0 -and ([DateTime]::UtcNow - $lastOutputUtc).TotalMinutes -ge $IdleTimeoutMinutes) {
+        # Leave the helper alive during cooperative cancellation so its finally blocks can run.
+        if ($IdleTimeoutMinutes -gt 0 -and ([DateTime]::UtcNow - $lastOutputUtc).TotalMinutes -ge $IdleTimeoutMinutes -and
+            -not [IO.File]::Exists($script:cancelPath)) {
             $timeoutMessage = "Exporter produced no output for $IdleTimeoutMinutes minute(s). Stopping the helper so the run does not hang forever."
             Write-Warning $timeoutMessage
             Write-RunLog "WARNING: $timeoutMessage"
@@ -334,7 +550,8 @@ function Invoke-CompiledExporter {
 
     $process.WaitForExit()
 
-    while ($null -ne $stdoutTask -and $stdoutTask.IsCompleted) {
+    # After exit, wait for the final buffered lines, including fast all-skipped runs.
+    while ($null -ne $stdoutTask) {
         $line = $stdoutTask.Result
         if ($null -eq $line) {
             break
@@ -345,7 +562,7 @@ function Invoke-CompiledExporter {
         $stdoutTask = $process.StandardOutput.ReadLineAsync()
     }
 
-    while ($null -ne $stderrTask -and $stderrTask.IsCompleted) {
+    while ($null -ne $stderrTask) {
         $line = $stderrTask.Result
         if ($null -eq $line) {
             break
@@ -356,6 +573,7 @@ function Invoke-CompiledExporter {
         $stderrTask = $process.StandardError.ReadLineAsync()
     }
 
+    Exit-IfCancelled $process.ExitCode
     if ($killedForIdleTimeout) {
         Write-RunLog "Compiled exporter exit code: 124"
         return 124
@@ -374,7 +592,7 @@ function Export-DrawingToPdf {
         [bool]$SkipUpToDate
     )
 
-    if ((Test-Path -LiteralPath $PdfPath) -and $SkipUpToDate) {
+    if ($SkipUpToDate -and (Test-Path -LiteralPath $PdfPath)) {
         $pdfInfo = Get-Item -LiteralPath $PdfPath
         $drawingInfo = Get-Item -LiteralPath $DrawingPath
         if ($pdfInfo.LastWriteTimeUtc -ge $drawingInfo.LastWriteTimeUtc) {
@@ -405,7 +623,7 @@ function Export-DrawingToPdf {
     if ($null -eq $model) {
         return [pscustomobject]@{
             Status = "Failed"
-            Message = "OpenDoc6 failed. Errors=$openErrors Warnings=$openWarnings"
+            Message = "OpenDoc6 failed. $(Format-SwOpenResult $openErrors $openWarnings) $(Get-SwOpenFailureHelp $openErrors)"
         }
     }
 
@@ -417,7 +635,7 @@ function Export-DrawingToPdf {
         if (-not $ok) {
             return [pscustomobject]@{
                 Status = "Failed"
-                Message = "SaveAs PDF failed. Errors=$saveErrors Warnings=$saveWarnings"
+                Message = "SaveAs PDF failed. $(Format-SwSaveResult $saveErrors $saveWarnings)"
             }
         }
 
@@ -440,11 +658,42 @@ function Export-DrawingToPdf {
 $configFullPath = Resolve-FullPath $ConfigPath
 $config = Get-Content -Raw -Path $configFullPath | ConvertFrom-Json
 
-$packAndGoFolder = Resolve-FullPath $config.PackAndGoFolder
+if ([string]::IsNullOrWhiteSpace($config.OutputFolder)) {
+    throw "Select a PDF output folder."
+}
 $outputFolder = Resolve-FullPath $config.OutputFolder
-$logFolder = Resolve-FullPath $config.LogFolder
-$createPackAndGoFirst = [bool](Get-ConfigValue $config "CreatePackAndGoFirst" $false)
+$logFolder = Resolve-FullPath (Get-ConfigValue $config "LogFolder" ".\logs")
+$defaultPythonExecutable = Join-Path $env:USERPROFILE ".cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
+$pythonExecutable = [string](Get-ConfigValue $config "PythonExecutable" $defaultPythonExecutable)
 $topAssemblyPathValue = [string](Get-ConfigValue $config "TopAssemblyPath" "")
+
+New-DirectoryIfMissing $logFolder
+$script:RunLogPath = Join-Path $logFolder "last_export_wrapper.log"
+"[$([DateTime]::Now.ToString('s'))] Starting export wrapper" | Set-Content -LiteralPath $script:RunLogPath -Encoding UTF8
+Write-RunLog "Config: $configFullPath"
+Write-RunLog "OutputFolder: $outputFolder"
+Exit-IfCancelled
+
+if (Get-ConfigValue $config "MasterListOnly" $false) {
+    if (-not (Test-Path -LiteralPath $outputFolder -PathType Container)) {
+        throw "PDF folder does not exist: $outputFolder"
+    }
+    if ($DryRun) {
+        Write-Host "Dry run only: Would merge drawing PDFs in $outputFolder"
+        exit 0
+    }
+    try {
+        Invoke-MasterPdfMerge $outputFolder $topAssemblyPathValue $pythonExecutable -MasterOnly | Out-Null
+        exit 0
+    }
+    catch {
+        Write-RunLog "Master PDF merge failed: $($_.Exception.Message)"
+        throw
+    }
+}
+
+$packAndGoFolder = Resolve-FullPath $config.PackAndGoFolder
+$createPackAndGoFirst = [bool](Get-ConfigValue $config "CreatePackAndGoFirst" $false)
 $topAssemblyPath = $topAssemblyPathValue
 if ($topAssemblyPathValue.Trim().Length -gt 0) {
     $topAssemblyPath = Resolve-FullPath $topAssemblyPathValue
@@ -453,11 +702,13 @@ $flattenPackAndGo = [bool](Get-ConfigValue $config "FlattenPackAndGo" $true)
 $overwriteExistingPdfs = [bool](Get-ConfigValue $config "OverwriteExistingPdfs" $true)
 $openSolidWorksVisible = [bool](Get-ConfigValue $config "OpenSolidWorksVisible" $true)
 $skipUpToDatePdfs = [bool](Get-ConfigValue $config "SkipUpToDatePdfs" $true)
+if ((Get-ConfigValue $config "SkipExistingPdfs" $false) -or -not $overwriteExistingPdfs) {
+    $overwriteExistingPdfs = $false
+    $skipUpToDatePdfs = $false
+}
 $includeToolboxComponents = [bool](Get-ConfigValue $config "IncludeToolboxComponents" $false)
 $idleTimeoutMinutes = [int](Get-ConfigValue $config "IdleTimeoutMinutes" 10)
 $createMasterPdf = [bool](Get-ConfigValue $config "CreateMasterPdf" $true)
-$defaultPythonExecutable = Join-Path $env:USERPROFILE ".cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
-$pythonExecutable = [string](Get-ConfigValue $config "PythonExecutable" $defaultPythonExecutable)
 $usePowerShellFallback = [bool](Get-ConfigValue $config "UsePowerShellFallback" $false)
 
 if ($createPackAndGoFirst) {
@@ -469,12 +720,7 @@ elseif (-not (Test-Path -LiteralPath $packAndGoFolder)) {
     throw "Pack and Go folder does not exist: $packAndGoFolder"
 }
 
-New-DirectoryIfMissing $logFolder
-$script:RunLogPath = Join-Path $logFolder "last_export_wrapper.log"
-"[$([DateTime]::Now.ToString('s'))] Starting export wrapper" | Set-Content -Path $script:RunLogPath -Encoding UTF8
-Write-RunLog "Config: $configFullPath"
 Write-RunLog "PackAndGoFolder: $packAndGoFolder"
-Write-RunLog "OutputFolder: $outputFolder"
 Write-RunLog "CreateMasterPdf: $createMasterPdf"
 
 if (-not $DryRun) {
@@ -516,7 +762,10 @@ if ($createPackAndGoFirst -and $DryRun -and -not (Test-Path -LiteralPath $packAn
 Write-Host "Scanning Pack and Go folder for drawings: $packAndGoFolder"
 $drawings = @(
     Get-ChildItem -LiteralPath $packAndGoFolder -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { -not $_.PSIsContainer -and $_.Name -match "\.slddrw$" } |
+        Where-Object {
+            Exit-IfCancelled
+            -not $_.PSIsContainer -and $_.Name -match "\.slddrw$"
+        } |
         Sort-Object FullName
 )
 
@@ -524,6 +773,7 @@ Write-Host "Found $($drawings.Count) drawing(s)."
 
 $plan = @(
     $drawings | ForEach-Object {
+        Exit-IfCancelled
         [pscustomobject]@{
             DrawingPath = $_.FullName
             PdfPath = [System.IO.Path]::Combine($outputFolder, ([System.IO.Path]::GetFileNameWithoutExtension($_.Name) + ".pdf"))
@@ -533,6 +783,8 @@ $plan = @(
 
 Write-CsvSafe (Join-Path $logFolder "pack_and_go_export_plan.csv") $plan
 Write-PartsWithoutDrawingsReport $packAndGoFolder (Join-Path $logFolder "parts_without_drawings.txt") $drawings
+Write-AssembliesWithoutDrawingsReport $packAndGoFolder (Join-Path $logFolder "assemblies_without_drawings.txt") $drawings
+Exit-IfCancelled
 
 if ($DryRun) {
     Write-Host "Dry run complete. No PDFs were exported."
@@ -580,9 +832,11 @@ Write-Warning "Compiled exporter failed with exit code $compiledExitCode. Fallin
 $exports = New-Object System.Collections.Generic.List[object]
 $failures = New-Object System.Collections.Generic.List[object]
 
+Exit-IfCancelled
 $sw = Get-SolidWorksApplication $openSolidWorksVisible
 
 foreach ($item in $plan) {
+    if ([IO.File]::Exists($script:cancelPath)) { break }
     Write-Host "Exporting $($item.DrawingPath)"
     $result = Export-DrawingToPdf $sw $item.DrawingPath $item.PdfPath $overwriteExistingPdfs $skipUpToDatePdfs
 
@@ -603,6 +857,7 @@ foreach ($item in $plan) {
 
 Write-CsvSafe (Join-Path $logFolder "pack_and_go_exported_pdfs.csv") $exports.ToArray()
 Write-CsvSafe (Join-Path $logFolder "pack_and_go_failed_exports.csv") $failures.ToArray()
+Exit-IfCancelled
 
 Write-Host "Done."
 Write-Host "PDF folder: $outputFolder"

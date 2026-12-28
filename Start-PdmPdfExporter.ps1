@@ -11,6 +11,9 @@ $exporterPath = Join-Path $scriptRoot "Export-PackAndGoDrawings.ps1"
 $logsRoot = Join-Path $scriptRoot "logs"
 $appCrashLogPath = Join-Path $logsRoot "app_crash.log"
 $script:currentExporterProcess = $null
+$script:cancelPath = $null
+$script:cancelRequested = $false
+$script:closeAfterCancel = $false
 
 function Write-AppCrashLog {
     param([string]$Message)
@@ -44,12 +47,14 @@ function Write-AppCrashLog {
 function Get-DefaultConfig {
     [pscustomobject]@{
         CreatePackAndGoFirst = $false
+        MasterListOnly = $false
         TopAssemblyPath = ""
         PackAndGoFolder = "C:\Con-Tek PDM Vault\Projects\3172 Greenheck - Additional Module\Solidworks"
         OutputFolder = "U:\JOB MISC\3154\Final Drawings"
         LogFolder = ".\logs"
         OverwriteExistingPdfs = $true
         SkipUpToDatePdfs = $true
+        SkipExistingPdfs = $false
         OpenSolidWorksVisible = $true
         FlattenPackAndGo = $true
         IncludeToolboxComponents = $false
@@ -171,7 +176,7 @@ function Process-OutputLine {
 
     if ($Line -match '^EXPORT_STAGE\|(.*)$') {
         $stage = $matches[1]
-        $StatusLabel.Text = $stage
+        if (-not $script:cancelRequested) { $StatusLabel.Text = $stage }
         $StatusLabel.Refresh()
         Append-Log $LogBox $stage
         return
@@ -200,7 +205,7 @@ function Process-OutputLine {
             $ProgressBar.Value = [Math]::Min($current, $total)
             $ProgressLabel.Text = "$current / $total complete, $remaining left"
             $ProgressLabel.Refresh()
-            $StatusLabel.Text = "Exporting drawings..."
+            if (-not $script:cancelRequested) { $StatusLabel.Text = "Exporting drawings..." }
             $StatusLabel.Refresh()
         }
 
@@ -275,27 +280,42 @@ $form.StartPosition = "CenterScreen"
 $form.Size = New-Object System.Drawing.Size(900, 650)
 $form.MinimumSize = New-Object System.Drawing.Size(820, 610)
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+function Request-ExportCancellation {
+    if ($script:cancelRequested -or -not $script:currentExporterProcess -or $script:currentExporterProcess.HasExited) {
+        return
+    }
+    try {
+        [System.IO.File]::WriteAllText($script:cancelPath, "cancel")
+        $script:cancelRequested = $true
+        $cancelButton.Enabled = $false
+        $statusLabel.Text = "Cancelling... waiting for the current operation and cleanup."
+        Append-Log $logBox $statusLabel.Text
+    }
+    catch {
+        $statusLabel.Text = "Could not request cancellation. Try again."
+        Append-Log $logBox $_.Exception.Message
+    }
+}
+
 $form.Add_FormClosing({
     param($sender, $eventArgs)
 
-    if ($script:currentExporterProcess -and -not $script:currentExporterProcess.HasExited) {
+    if ($script:currentExporterProcess) {
+        $eventArgs.Cancel = $true
+        if ($script:cancelRequested -or $script:currentExporterProcess.HasExited) {
+            $script:closeAfterCancel = $true
+            return
+        }
         $answer = [System.Windows.Forms.MessageBox]::Show(
             $form,
-            "An export is still running. Stop it and close the app?",
+            "Cancel the export and close after cleanup?",
             "Export running",
             "YesNo",
             "Warning")
 
-        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) {
-            $eventArgs.Cancel = $true
-            return
-        }
-
-        try {
-            $script:currentExporterProcess.Kill()
-        }
-        catch {
-            Write-AppCrashLog "Could not stop exporter process during app close: $($_.Exception.ToString())"
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+            Request-ExportCancellation
+            $script:closeAfterCancel = $script:cancelRequested -or $script:currentExporterProcess.HasExited
         }
     }
 })
@@ -307,7 +327,7 @@ $createPackAndGo.Location = New-Object System.Drawing.Point(170, 22)
 $createPackAndGo.Size = New-Object System.Drawing.Size(310, 24)
 $form.Controls.Add($createPackAndGo)
 
-Add-Label $form "Top assembly" 18 62 | Out-Null
+$assemblyLabel = Add-Label $form "Top assembly" 18 62
 $topAssemblyBox = Add-TextBox $form $config.TopAssemblyPath 170 60 590
 $browseTopAssemblyButton = Add-Button $form "Browse..." 775 58 88
 
@@ -319,12 +339,14 @@ Add-Label $form "PDF output folder" 18 150 | Out-Null
 $outputBox = Add-TextBox $form $config.OutputFolder 170 148 590
 $browseOutputButton = Add-Button $form "Browse..." 775 146 88
 
-$overwriteExisting = New-Object System.Windows.Forms.CheckBox
-$overwriteExisting.Text = "Overwrite existing PDFs"
-$overwriteExisting.Checked = [bool]$config.OverwriteExistingPdfs
-$overwriteExisting.Location = New-Object System.Drawing.Point(170, 190)
-$overwriteExisting.Size = New-Object System.Drawing.Size(180, 24)
-$form.Controls.Add($overwriteExisting)
+Add-Label $form "Existing PDFs" 18 191 | Out-Null
+$existingMode = New-Object System.Windows.Forms.ComboBox
+$existingMode.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$existingMode.Items.AddRange([object[]]@("Skip all existing PDFs", "Skip up-to-date PDFs", "Overwrite all PDFs"))
+$existingMode.SelectedIndex = if ($config.SkipExistingPdfs -or -not $config.OverwriteExistingPdfs) { 0 } elseif ($config.SkipUpToDatePdfs) { 1 } else { 2 }
+$existingMode.Location = New-Object System.Drawing.Point(170, 190)
+$existingMode.Width = 180
+$form.Controls.Add($existingMode)
 
 $showSolidWorks = New-Object System.Windows.Forms.CheckBox
 $showSolidWorks.Text = "Show SolidWorks while exporting"
@@ -340,12 +362,12 @@ $dryRun.Location = New-Object System.Drawing.Point(600, 190)
 $dryRun.Size = New-Object System.Drawing.Size(120, 24)
 $form.Controls.Add($dryRun)
 
-$skipUpToDate = New-Object System.Windows.Forms.CheckBox
-$skipUpToDate.Text = "Skip up-to-date PDFs"
-$skipUpToDate.Checked = [bool]$config.SkipUpToDatePdfs
-$skipUpToDate.Location = New-Object System.Drawing.Point(170, 220)
-$skipUpToDate.Size = New-Object System.Drawing.Size(180, 24)
-$form.Controls.Add($skipUpToDate)
+$masterOnly = New-Object System.Windows.Forms.CheckBox
+$masterOnly.Text = "Make master list only"
+$masterOnly.Checked = [bool]$config.MasterListOnly
+$masterOnly.Location = New-Object System.Drawing.Point(170, 220)
+$masterOnly.Size = New-Object System.Drawing.Size(180, 24)
+$form.Controls.Add($masterOnly)
 
 $flattenPackAndGo = New-Object System.Windows.Forms.CheckBox
 $flattenPackAndGo.Text = "Flatten Pack and Go folder"
@@ -363,9 +385,30 @@ $form.Controls.Add($includeToolbox)
 
 $runButton = New-Object System.Windows.Forms.Button
 $runButton.Text = "Run"
-$runButton.Location = New-Object System.Drawing.Point(170, 262)
+$runButton.Location = New-Object System.Drawing.Point(60, 262)
 $runButton.Size = New-Object System.Drawing.Size(100, 34)
 $form.Controls.Add($runButton)
+
+$cancelButton = New-Object System.Windows.Forms.Button
+$cancelButton.Text = "Cancel"
+$cancelButton.Location = New-Object System.Drawing.Point(170, 262)
+$cancelButton.Size = New-Object System.Drawing.Size(100, 34)
+$cancelButton.Enabled = $false
+$cancelButton.Add_Click({ Request-ExportCancellation })
+$form.Controls.Add($cancelButton)
+
+function Update-ExportMode {
+    $export = -not $masterOnly.Checked
+    foreach ($control in @($createPackAndGo, $packFolderBox, $browsePackFolderButton, $existingMode, $showSolidWorks, $flattenPackAndGo, $includeToolbox)) {
+        $control.Enabled = $export
+    }
+    $dryRun.Visible = $export
+    $assemblyLabel.Text = if ($export) { "Top assembly" } else { "Assembly (optional)" }
+    $runButton.Text = if ($export) { "Run" } else { "Merge PDFs" }
+}
+
+$masterOnly.Add_CheckedChanged({ Update-ExportMode })
+Update-ExportMode
 
 $saveButton = New-Object System.Windows.Forms.Button
 $saveButton.Text = "Save Config"
@@ -428,12 +471,14 @@ $form.Controls.Add($logBox)
 function Build-ConfigFromForm {
     [pscustomobject]@{
         CreatePackAndGoFirst = $createPackAndGo.Checked
+        MasterListOnly = $masterOnly.Checked
         TopAssemblyPath = $topAssemblyBox.Text.Trim()
         PackAndGoFolder = $packFolderBox.Text.Trim()
         OutputFolder = $outputBox.Text.Trim()
         LogFolder = ".\logs"
-        OverwriteExistingPdfs = $overwriteExisting.Checked
-        SkipUpToDatePdfs = $skipUpToDate.Checked
+        OverwriteExistingPdfs = $existingMode.SelectedIndex -ne 0
+        SkipUpToDatePdfs = $existingMode.SelectedIndex -eq 1
+        SkipExistingPdfs = $existingMode.SelectedIndex -eq 0
         OpenSolidWorksVisible = $showSolidWorks.Checked
         FlattenPackAndGo = $flattenPackAndGo.Checked
         IncludeToolboxComponents = $includeToolbox.Checked
@@ -503,12 +548,18 @@ $runButton.Add_Click({
         return
     }
 
-    if ($createPackAndGo.Checked -and -not (Test-Path -LiteralPath $topAssemblyBox.Text)) {
+    if ($masterOnly.Checked) {
+        if ([string]::IsNullOrWhiteSpace($outputBox.Text) -or -not (Test-Path -LiteralPath $outputBox.Text.Trim() -PathType Container)) {
+            [System.Windows.Forms.MessageBox]::Show($form, "Select the PDF output folder containing the drawing PDFs.", "Folder required", "OK", "Warning") | Out-Null
+            return
+        }
+    }
+    elseif ($createPackAndGo.Checked -and -not (Test-Path -LiteralPath $topAssemblyBox.Text)) {
         [System.Windows.Forms.MessageBox]::Show($form, "Please select a valid top assembly before creating Pack and Go.", "Assembly required", "OK", "Warning") | Out-Null
         return
     }
 
-    if ((-not $createPackAndGo.Checked) -and -not (Test-Path -LiteralPath $packFolderBox.Text)) {
+    elseif ((-not $createPackAndGo.Checked) -and -not (Test-Path -LiteralPath $packFolderBox.Text)) {
         [System.Windows.Forms.MessageBox]::Show($form, "Please select a valid Pack and Go folder.", "Folder required", "OK", "Warning") | Out-Null
         return
     }
@@ -523,10 +574,11 @@ $runButton.Add_Click({
 
     $runButton.Enabled = $false
     $saveButton.Enabled = $false
-    $statusLabel.Text = "Running exporter..."
+    $masterOnly.Enabled = $false
+    $statusLabel.Text = if ($masterOnly.Checked) { "Creating master PDF..." } else { "Running exporter..." }
     $progressBar.Value = 0
     $progressBar.Maximum = 1
-    $progressLabel.Text = "0 / 0 complete, 0 left"
+    $progressLabel.Text = if ($masterOnly.Checked) { "Merging PDFs" } else { "0 / 0 complete, 0 left" }
     $logBox.Clear()
 
     $arguments = @(
@@ -537,7 +589,7 @@ $runButton.Add_Click({
         "-ConfigPath", "`"$configPath`""
     )
 
-    if ($dryRun.Checked) {
+    if ($dryRun.Checked -and -not $masterOnly.Checked) {
         $arguments += "-DryRun"
     }
 
@@ -551,8 +603,12 @@ $runButton.Add_Click({
     $process.StartInfo.CreateNoWindow = $true
 
     try {
+        # Each child process inherits the same unique signal for this run only.
+        $script:cancelPath = Join-Path ([IO.Path]::GetTempPath()) ("sw-export-" + [guid]::NewGuid() + ".cancel")
+        $process.StartInfo.EnvironmentVariables["SW_PDF_CANCEL_FILE"] = $script:cancelPath
         [void]$process.Start()
         $script:currentExporterProcess = $process
+        $cancelButton.Enabled = $true
         $stdoutTask = $process.StandardOutput.ReadLineAsync()
         $stderrTask = $process.StandardError.ReadLineAsync()
 
@@ -575,7 +631,7 @@ $runButton.Add_Click({
 
         $process.WaitForExit()
 
-        while ($null -ne $stdoutTask -and $stdoutTask.IsCompleted) {
+        while ($null -ne $stdoutTask) {
             $line = $stdoutTask.Result
             if ($null -eq $line) {
                 break
@@ -585,7 +641,7 @@ $runButton.Add_Click({
             $stdoutTask = $process.StandardOutput.ReadLineAsync()
         }
 
-        while ($null -ne $stderrTask -and $stderrTask.IsCompleted) {
+        while ($null -ne $stderrTask) {
             $line = $stderrTask.Result
             if ($null -eq $line) {
                 break
@@ -595,10 +651,19 @@ $runButton.Add_Click({
             $stderrTask = $process.StandardError.ReadLineAsync()
         }
 
-        if ($process.ExitCode -eq 0) {
+        if ($process.ExitCode -eq 130) {
+            $statusLabel.Text = "Cancelled. Completed PDFs were kept."
+            if ($masterOnly.Checked) { $progressLabel.Text = "Merge cancelled" }
+        }
+        elseif ($process.ExitCode -eq 0) {
+            if ($masterOnly.Checked) {
+                $progressBar.Value = $progressBar.Maximum
+                $progressLabel.Text = "Master PDF complete"
+            }
             $statusLabel.Text = "Finished successfully"
         }
         else {
+            if ($masterOnly.Checked) { $progressLabel.Text = "Merge failed" }
             $statusLabel.Text = "Finished with errors. See log output."
         }
     }
@@ -607,9 +672,19 @@ $runButton.Add_Click({
         Append-Log $logBox $_.Exception.Message
     }
     finally {
+        $cancelButton.Enabled = $false
+        if ($script:cancelPath -and $process -and $script:currentExporterProcess -and $process.HasExited) {
+            try { [IO.File]::Delete($script:cancelPath) }
+            catch { Write-AppCrashLog "Could not remove cancel flag: $($_.Exception.Message)" }
+        }
+        $script:cancelRequested = $false
+        $script:cancelPath = $null
         $script:currentExporterProcess = $null
+        $process.Dispose()
         $runButton.Enabled = $true
+        $masterOnly.Enabled = $true
         $saveButton.Enabled = $true
+        if ($script:closeAfterCancel) { $form.Close() }
     }
 })
 

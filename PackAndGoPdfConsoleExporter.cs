@@ -7,6 +7,16 @@ using SolidWorks.Interop.swconst;
 
 internal static class PackAndGoPdfConsoleExporter
 {
+    private static readonly string CancelPath = System.Environment.GetEnvironmentVariable("SW_PDF_CANCEL_FILE");
+
+    private static void CheckCancellation()
+    {
+        if (File.Exists(CancelPath))
+        {
+            throw new OperationCanceledException();
+        }
+    }
+
     private static int Main(string[] args)
     {
         if (args.Length < 2)
@@ -51,6 +61,19 @@ internal static class PackAndGoPdfConsoleExporter
 
         try
         {
+            CheckCancellation();
+            int total = 0;
+            List<string> drawings = null;
+            if (!createPackAndGo && !overwrite)
+            {
+                drawings = PrepareDrawings(packFolder, outputFolder, maxDrawings, overwrite, out total);
+                if (drawings.Count == 0)
+                {
+                    return 0;
+                }
+            }
+
+            CheckCancellation();
             Console.WriteLine("Starting SolidWorks...");
             Type swType = Type.GetTypeFromProgID("SldWorks.Application");
             if (swType == null)
@@ -64,6 +87,7 @@ internal static class PackAndGoPdfConsoleExporter
 
             RestoreRecentLockFromMarker(swApp, recentLockRestorePath);
             RestoreDocumentVisibilityFromMarker(swApp, documentVisibilityRestorePath);
+            CheckCancellation();
 
             try
             {
@@ -92,84 +116,69 @@ internal static class PackAndGoPdfConsoleExporter
                 Console.Error.WriteLine("Warning: Could not lock recent documents list: " + ex.Message);
             }
 
+            CheckCancellation();
             if (createPackAndGo)
             {
                 CreatePackAndGo(swApp, topAssemblyPath, packFolder, flattenPackAndGo, includeToolbox);
+                CheckCancellation();
             }
 
-            Directory.CreateDirectory(outputFolder);
-
-            if (!Directory.Exists(packFolder))
+            if (drawings == null)
             {
-                Console.Error.WriteLine("Pack and Go folder does not exist: " + packFolder);
-                return 2;
+                drawings = PrepareDrawings(packFolder, outputFolder, maxDrawings, overwrite, out total);
             }
-
-            IEnumerable<string> drawingsQuery = Directory
-                .EnumerateFiles(packFolder, "*.SLDDRW", SearchOption.AllDirectories)
-                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
-
-            if (maxDrawings > 0)
-            {
-                drawingsQuery = drawingsQuery.Take(maxDrawings);
-            }
-
-            var drawings = drawingsQuery.ToList();
-
-            Console.WriteLine("Found " + drawings.Count + " drawing(s).");
-            WritePartsWithoutDrawingsReport(packFolder, outputFolder, drawings);
-
-            if (drawings.Count == 0)
-            {
-                return 0;
-            }
-
+            skipped = total - drawings.Count;
             string exportedLogPath = Path.Combine(outputFolder, "pack_and_go_exported_pdfs.csv");
             string failedLogPath = Path.Combine(outputFolder, "pack_and_go_failed_exports.csv");
-            WriteCsvHeader(exportedLogPath);
-            WriteCsvHeader(failedLogPath);
-
-            int current = 0;
+            int current = skipped;
             foreach (string drawingPath in drawings)
             {
+                CheckCancellation();
                 current++;
                 string pdfPath = Path.Combine(outputFolder, Path.GetFileNameWithoutExtension(drawingPath) + ".pdf");
                 Console.WriteLine("Exporting " + drawingPath);
 
-                if (File.Exists(pdfPath) && skipUpToDate && File.GetLastWriteTimeUtc(pdfPath) >= File.GetLastWriteTimeUtc(drawingPath))
+                if (overwrite && skipUpToDate && File.Exists(pdfPath) && File.GetLastWriteTimeUtc(pdfPath) >= File.GetLastWriteTimeUtc(drawingPath))
                 {
                     Console.WriteLine("Skipped up-to-date PDF: " + pdfPath);
                     skipped++;
                     AppendCsvRow(exportedLogPath, drawingPath, pdfPath, "Up to date", "PDF is newer than drawing");
-                    WriteProgress(current, drawings.Count, "Up to date", drawingPath);
+                    WriteProgress(current, total, "Up to date", drawingPath);
                     continue;
                 }
 
-                if (File.Exists(pdfPath) && !overwrite)
+                if (!overwrite && File.Exists(pdfPath))
                 {
                     Console.WriteLine("Skipped existing PDF: " + pdfPath);
                     skipped++;
                     AppendCsvRow(exportedLogPath, drawingPath, pdfPath, "Skipped", "PDF already exists");
-                    WriteProgress(current, drawings.Count, "Skipped", drawingPath);
+                    WriteProgress(current, total, "Skipped", drawingPath);
                     continue;
                 }
 
                 string message;
-                if (ExportDrawing(swApp, drawingPath, pdfPath, out message))
+                CheckCancellation();
+                if (ExportDrawing(swApp, drawingPath, pdfPath, overwrite, out message))
                 {
                     Console.WriteLine("Exported " + pdfPath);
                     exported++;
                     AppendCsvRow(exportedLogPath, drawingPath, pdfPath, "Exported", message);
-                    WriteProgress(current, drawings.Count, "Exported", drawingPath);
+                    WriteProgress(current, total, "Exported", drawingPath);
                 }
                 else
                 {
                     Console.Error.WriteLine("Failed: " + drawingPath + " - " + message);
                     failed++;
                     AppendCsvRow(failedLogPath, drawingPath, pdfPath, "Failed", message);
-                    WriteProgress(current, drawings.Count, "Failed", drawingPath);
+                    WriteProgress(current, total, "Failed", drawingPath);
                 }
             }
+            CheckCancellation();
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("Cancellation requested. Cleaning up SolidWorks.");
+            return 130;
         }
         catch (Exception ex)
         {
@@ -361,6 +370,55 @@ internal static class PackAndGoPdfConsoleExporter
         return int.Parse(args[index]);
     }
 
+    private static List<string> PrepareDrawings(string packFolder, string outputFolder, int limit, bool overwrite, out int total)
+    {
+        Directory.CreateDirectory(outputFolder);
+        IEnumerable<string> paths = Directory.EnumerateFiles(packFolder, "*.SLDDRW", SearchOption.AllDirectories)
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
+        var drawings = (limit > 0 ? paths.Take(limit) : paths).ToList();
+        total = drawings.Count;
+        CheckCancellation();
+        Console.WriteLine("Found " + total + " drawing(s).");
+        WritePartsWithoutDrawingsReport(packFolder, outputFolder, drawings);
+        CheckCancellation();
+        WriteAssembliesWithoutDrawingsReport(packFolder, outputFolder, drawings);
+        CheckCancellation();
+
+        string exportedLog = Path.Combine(outputFolder, "pack_and_go_exported_pdfs.csv");
+        WriteCsvHeader(exportedLog);
+        WriteCsvHeader(Path.Combine(outputFolder, "pack_and_go_failed_exports.csv"));
+        if (overwrite || total == 0)
+        {
+            return drawings;
+        }
+
+        // Index the network folder once and batch the skipped rows into one CSV write.
+        var existing = new HashSet<string>(
+            Directory.EnumerateFiles(outputFolder, "*.pdf").Select(Path.GetFileName),
+            StringComparer.OrdinalIgnoreCase);
+        var skippedRows = new List<string>();
+        var pending = new List<string>();
+        foreach (string drawing in drawings)
+        {
+            CheckCancellation();
+            string name = Path.GetFileNameWithoutExtension(drawing) + ".pdf";
+            if (existing.Contains(name))
+            {
+                skippedRows.Add(CsvRow(drawing, Path.Combine(outputFolder, name), "Skipped", "PDF already exists"));
+            }
+            else
+            {
+                pending.Add(drawing);
+            }
+        }
+        if (skippedRows.Count > 0)
+        {
+            File.AppendAllLines(exportedLog, skippedRows);
+            WriteProgress(skippedRows.Count, total, "Skipped", skippedRows.Count + " existing PDFs");
+        }
+        return pending;
+    }
+
     private static void WriteProgress(int current, int total, string status, string drawingPath)
     {
         int remaining = Math.Max(0, total - current);
@@ -374,9 +432,12 @@ internal static class PackAndGoPdfConsoleExporter
 
     private static void AppendCsvRow(string path, string drawingPath, string pdfPath, string status, string message)
     {
-        File.AppendAllText(
-            path,
-            Csv(drawingPath) + "," + Csv(pdfPath) + "," + Csv(status) + "," + Csv(message) + System.Environment.NewLine);
+        File.AppendAllText(path, CsvRow(drawingPath, pdfPath, status, message) + System.Environment.NewLine);
+    }
+
+    private static string CsvRow(string drawingPath, string pdfPath, string status, string message)
+    {
+        return Csv(drawingPath) + "," + Csv(pdfPath) + "," + Csv(status) + "," + Csv(message);
     }
 
     private static string Csv(string value)
@@ -417,6 +478,36 @@ internal static class PackAndGoPdfConsoleExporter
         File.WriteAllLines(reportPath, lines);
         Console.WriteLine("Parts without drawings: " + missingParts.Count);
         Console.WriteLine("Parts without drawings list: " + reportPath);
+    }
+
+    private static void WriteAssembliesWithoutDrawingsReport(string packFolder, string outputFolder, IEnumerable<string> drawings)
+    {
+        var drawingNames = new HashSet<string>(
+            drawings.Select(path => Path.GetFileNameWithoutExtension(path)),
+            StringComparer.OrdinalIgnoreCase);
+
+        var missingAssemblies = Directory
+            .EnumerateFiles(packFolder, "*.SLDASM", SearchOption.AllDirectories)
+            .Where(path => !drawingNames.Contains(Path.GetFileNameWithoutExtension(path)))
+            .Select(path => GetRelativePath(packFolder, path))
+            .OrderBy(path => Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)
+            .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        string reportPath = Path.Combine(outputFolder, "assemblies_without_drawings.txt");
+        var lines = new List<string>
+        {
+            "Assemblies without drawings",
+            "Pack and Go folder: " + packFolder,
+            "Count: " + missingAssemblies.Count,
+            ""
+        };
+        lines.AddRange(missingAssemblies);
+
+        Directory.CreateDirectory(outputFolder);
+        File.WriteAllLines(reportPath, lines);
+        Console.WriteLine("Assemblies without drawings: " + missingAssemblies.Count);
+        Console.WriteLine("Assemblies without drawings list: " + reportPath);
     }
 
     private static string GetRelativePath(string basePath, string fullPath)
@@ -484,9 +575,13 @@ internal static class PackAndGoPdfConsoleExporter
 
             if (model == null)
             {
-                throw new InvalidOperationException("OpenDoc6 failed while opening Pack and Go source. Errors=" + openErrors + " Warnings=" + openWarnings);
+                throw new InvalidOperationException(
+                    "OpenDoc6 failed while opening Pack and Go source. " +
+                    FormatOpenResult(openErrors, openWarnings) +
+                    " " + GetOpenFailureHelp(openErrors));
             }
 
+            CheckCancellation();
             PackAndGo packAndGo = model.Extension.GetPackAndGo();
             packAndGo.IncludeDrawings = true;
             packAndGo.IncludeSimulationResults = false;
@@ -500,6 +595,7 @@ internal static class PackAndGoPdfConsoleExporter
                 throw new InvalidOperationException("SolidWorks rejected the Pack and Go output folder: " + packFolder);
             }
 
+            CheckCancellation();
             object result = model.Extension.SavePackAndGo(packAndGo);
             int statusCount = 0;
             Array statuses = result as Array;
@@ -516,19 +612,20 @@ internal static class PackAndGoPdfConsoleExporter
         }
     }
 
-    private static bool ExportDrawing(ISldWorks swApp, string drawingPath, string pdfPath, out string message)
+    private static bool ExportDrawing(ISldWorks swApp, string drawingPath, string pdfPath, bool overwrite, out string message)
     {
-        if (ExportDrawingAttempt(swApp, drawingPath, pdfPath, true, true, out message))
+        if (ExportDrawingAttempt(swApp, drawingPath, pdfPath, overwrite, true, true, out message))
         {
             return true;
         }
 
+        CheckCancellation();
         string firstMessage = message;
         Console.Error.WriteLine("Warning: First PDF export attempt failed for " + drawingPath + " - " + firstMessage);
         Console.Error.WriteLine("Warning: Retrying with standard silent open and basic PDF save.");
 
         string retryMessage;
-        if (ExportDrawingAttempt(swApp, drawingPath, pdfPath, false, false, out retryMessage))
+        if (ExportDrawingAttempt(swApp, drawingPath, pdfPath, overwrite, false, false, out retryMessage))
         {
             message = "OK after retry. First attempt: " + firstMessage;
             return true;
@@ -538,7 +635,7 @@ internal static class PackAndGoPdfConsoleExporter
         return false;
     }
 
-    private static bool ExportDrawingAttempt(ISldWorks swApp, string drawingPath, string pdfPath, bool openReadOnly, bool usePdfData, out string message)
+    private static bool ExportDrawingAttempt(ISldWorks swApp, string drawingPath, string pdfPath, bool overwrite, bool openReadOnly, bool usePdfData, out string message)
     {
         message = "OK";
         ModelDoc2 model = null;
@@ -563,7 +660,7 @@ internal static class PackAndGoPdfConsoleExporter
 
             if (model == null)
             {
-                message = "OpenDoc6 failed. Errors=" + openErrors + " Warnings=" + openWarnings;
+                message = "OpenDoc6 failed. " + FormatOpenResult(openErrors, openWarnings) + " " + GetOpenFailureHelp(openErrors);
                 return false;
             }
 
@@ -607,13 +704,13 @@ internal static class PackAndGoPdfConsoleExporter
 
             if (!ok)
             {
-                message = "SaveAs failed to temp PDF. Errors=" + saveErrors + " (" + DecodeSaveErrors(saveErrors) + ") Warnings=" + saveWarnings + " TempPath=" + tempPdfPath;
+                message = "SaveAs failed to temp PDF. Errors=" + saveErrors + " (" + DecodeSaveErrors(saveErrors) + ") Warnings=" + saveWarnings + " (" + DecodeSaveWarnings(saveWarnings) + ") TempPath=" + tempPdfPath;
                 return false;
             }
 
             try
             {
-                File.Copy(tempPdfPath, pdfPath, true);
+                File.Copy(tempPdfPath, pdfPath, overwrite);
                 File.Delete(tempPdfPath);
             }
             catch (Exception ex)
@@ -719,5 +816,115 @@ internal static class PackAndGoPdfConsoleExporter
         }
 
         return string.Join(", ", names.ToArray());
+    }
+
+    private static string DecodeSaveWarnings(int warnings)
+    {
+        if (warnings == 0)
+        {
+            return "None";
+        }
+
+        var names = new List<string>();
+        foreach (swFileSaveWarning_e value in Enum.GetValues(typeof(swFileSaveWarning_e)))
+        {
+            int flag = (int)value;
+            if (flag != 0 && (warnings & flag) == flag)
+            {
+                names.Add(value.ToString());
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            return "Unknown";
+        }
+
+        return string.Join(", ", names.ToArray());
+    }
+
+    private static string FormatOpenResult(int errors, int warnings)
+    {
+        return "Errors=" + errors + " (" + DecodeLoadErrors(errors) + ") Warnings=" + warnings + " (" + DecodeLoadWarnings(warnings) + ")";
+    }
+
+    private static string DecodeLoadErrors(int errors)
+    {
+        if (errors == 0)
+        {
+            return "None";
+        }
+
+        var names = new List<string>();
+        foreach (swFileLoadError_e value in Enum.GetValues(typeof(swFileLoadError_e)))
+        {
+            int flag = (int)value;
+            if (flag != 0 && (errors & flag) == flag)
+            {
+                names.Add(value.ToString());
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            return "Unknown";
+        }
+
+        return string.Join(", ", names.ToArray());
+    }
+
+    private static string DecodeLoadWarnings(int warnings)
+    {
+        if (warnings == 0)
+        {
+            return "None";
+        }
+
+        var names = new List<string>();
+        foreach (swFileLoadWarning_e value in Enum.GetValues(typeof(swFileLoadWarning_e)))
+        {
+            int flag = (int)value;
+            if (flag != 0 && (warnings & flag) == flag)
+            {
+                names.Add(value.ToString());
+            }
+        }
+
+        if (names.Count == 0)
+        {
+            return "Unknown";
+        }
+
+        return string.Join(", ", names.ToArray());
+    }
+
+    private static string GetOpenFailureHelp(int errors)
+    {
+        if ((errors & (int)swFileLoadError_e.swFileCriticalDataRepairError) != 0)
+        {
+            return "SolidWorks says this file needs critical data repair. Open it manually in SolidWorks, allow repair prompts to finish, rebuild/save it, then rerun the exporter.";
+        }
+
+        if ((errors & (int)swFileLoadError_e.swFileRequiresRepairError) != 0)
+        {
+            return "SolidWorks says this file requires repair. Open it manually in SolidWorks, repair/rebuild/save it, then rerun the exporter.";
+        }
+
+        if ((errors & (int)swFileLoadError_e.swFutureVersion) != 0)
+        {
+            return "This file was saved in a newer SolidWorks version than the installed exporter machine can open.";
+        }
+
+        if ((errors & (int)swFileLoadError_e.swFileNotFoundError) != 0)
+        {
+            return "Check that the selected file path exists and is accessible from this computer.";
+        }
+
+        if ((errors & (int)swFileLoadError_e.swApplicationBusy) != 0)
+        {
+            return "SolidWorks reported that it is busy. Close dialogs, let SolidWorks finish processing, then rerun.";
+        }
+
+        return "";
     }
 }

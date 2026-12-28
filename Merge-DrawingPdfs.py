@@ -2,13 +2,22 @@ import argparse
 import csv
 import datetime as _dt
 import io
+import os
 import re
+import tempfile
 import textwrap
 from pathlib import Path
 
 from pypdf import PdfWriter
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
+
+
+def check_cancelled():
+    signal = os.environ.get("SW_PDF_CANCEL_FILE")
+    if signal and os.path.isfile(signal):
+        print("Master PDF merge cancelled.")
+        raise SystemExit(130)
 
 
 def natural_key(text):
@@ -65,6 +74,10 @@ def read_parts_without_drawings(path):
     return [line.strip() for line in parts if line.strip()]
 
 
+def read_assemblies_without_drawings(path):
+    return read_parts_without_drawings(path)
+
+
 def draw_wrapped_line(pdf, text, x, y, max_chars=110, line_height=12, font_name="Helvetica", font_size=8):
     pdf.setFont(font_name, font_size)
     wrapped = textwrap.wrap(text, width=max_chars) or [""]
@@ -81,7 +94,7 @@ def new_summary_page():
     return buffer, pdf, width, height
 
 
-def add_summary_pages(writer, assembly_base, failed_drawings, parts_without_drawings):
+def add_summary_pages(writer, assembly_base, failed_drawings, parts_without_drawings, assemblies_without_drawings):
     buffer, pdf, width, height = new_summary_page()
     left = 42
     y = height - 42
@@ -104,6 +117,8 @@ def add_summary_pages(writer, assembly_base, failed_drawings, parts_without_draw
     pdf.drawString(left, y, f"Failed drawing exports: {len(failed_drawings)}")
     y -= line_height
     pdf.drawString(left, y, f"Parts without drawings: {len(parts_without_drawings)}")
+    y -= line_height
+    pdf.drawString(left, y, f"Assemblies without drawings: {len(assemblies_without_drawings)}")
     y -= 22
 
     pdf.setFont("Helvetica-Bold", 11)
@@ -133,6 +148,20 @@ def add_summary_pages(writer, assembly_base, failed_drawings, parts_without_draw
     else:
         pdf.setFont("Helvetica", 8)
         pdf.drawString(left, y, "None")
+        y -= 14
+
+    y -= 8
+    ensure_space(36)
+    pdf.setFont("Helvetica-Bold", 11)
+    pdf.drawString(left, y, "Assemblies Without Drawings")
+    y -= 14
+    if assemblies_without_drawings:
+        for assembly in assemblies_without_drawings:
+            ensure_space(18)
+            y = draw_wrapped_line(pdf, f"- {assembly}", left, y, max_chars=115, font_size=8)
+    else:
+        pdf.setFont("Helvetica", 8)
+        pdf.drawString(left, y, "None")
 
     pdf.save()
     buffer.seek(0)
@@ -148,7 +177,9 @@ def main():
     parser.add_argument("--failure-log", required=False)
     parser.add_argument("--failed-drawings-log", required=False)
     parser.add_argument("--parts-without-drawings", required=False)
+    parser.add_argument("--assemblies-without-drawings", required=False)
     args = parser.parse_args()
+    check_cancelled()
 
     pdf_folder = Path(args.pdf_folder)
     output_path = Path(args.output)
@@ -156,6 +187,7 @@ def main():
     failure_log_path = Path(args.failure_log) if args.failure_log else output_path.with_name("master_pdf_merge_failures.txt")
     failed_drawings_log_path = Path(args.failed_drawings_log) if args.failed_drawings_log else output_path.with_name("pack_and_go_failed_exports.csv")
     parts_without_drawings_path = Path(args.parts_without_drawings) if args.parts_without_drawings else output_path.with_name("parts_without_drawings.txt")
+    assemblies_without_drawings_path = Path(args.assemblies_without_drawings) if args.assemblies_without_drawings else output_path.with_name("assemblies_without_drawings.txt")
     assembly_base = Path(args.assembly_name).stem
 
     if not pdf_folder.is_dir():
@@ -163,6 +195,7 @@ def main():
 
     candidates = []
     for path in pdf_folder.glob("*.pdf"):
+        check_cancelled()
         if path.resolve() == output_path.resolve():
             continue
 
@@ -180,6 +213,7 @@ def main():
     failures = []
     merged = []
     for path in ordered:
+        check_cancelled()
         if path.stat().st_size == 0:
             failures.append(f"{path}\tPDF is zero bytes")
             continue
@@ -190,23 +224,34 @@ def main():
         except Exception as exc:
             failures.append(f"{path}\t{exc}")
 
+    check_cancelled()
     if not merged:
         failure_log_path.write_text("\n".join(failures) + "\n", encoding="utf-8")
         raise SystemExit(f"No PDFs could be merged. See: {failure_log_path}")
+
+    failed_drawings = read_failed_drawings(failed_drawings_log_path)
+    parts_without_drawings = read_parts_without_drawings(parts_without_drawings_path)
+    assemblies_without_drawings = read_assemblies_without_drawings(assemblies_without_drawings_path)
+    add_summary_pages(writer, assembly_base, failed_drawings, parts_without_drawings, assemblies_without_drawings)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    check_cancelled()
+    # Publish only a complete package, keeping any previous master intact on cancellation.
+    with tempfile.NamedTemporaryFile(dir=output_path.parent, suffix=".tmp", delete=False) as handle:
+        staged_path = Path(handle.name)
+    try:
+        with staged_path.open("wb") as handle:
+            writer.write(handle)
+        check_cancelled()
+        staged_path.replace(output_path)
+    finally:
+        staged_path.unlink(missing_ok=True)
 
     if failures:
         failure_log_path.write_text("\n".join(failures) + "\n", encoding="utf-8")
         print(f"WARNING: Some PDFs could not be merged. See: {failure_log_path}")
     elif failure_log_path.exists():
         failure_log_path.unlink()
-
-    failed_drawings = read_failed_drawings(failed_drawings_log_path)
-    parts_without_drawings = read_parts_without_drawings(parts_without_drawings_path)
-    add_summary_pages(writer, assembly_base, failed_drawings, parts_without_drawings)
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("wb") as handle:
-        writer.write(handle)
 
     today = _dt.date.today().isoformat()
     lines = [
